@@ -3,7 +3,7 @@ import cors from "cors";
 import { defaultConfig } from "./defaultConfig";
 import { collectBallBonus, startBallBonus, stepBallBonus, spinOnce } from "./engine";
 import { simulate } from "./sim";
-import type { CapInfo, SlotConfig, SpinEnvelope } from "./types";
+import type { CapInfo, LombardyState, LombardyStepResponse, SlotConfig, SpinEnvelope } from "./types";
 
 const app = express();
 app.use(cors());
@@ -20,11 +20,10 @@ app.post("/api/config", (req, res) => {
   res.json({ ok: true });
 });
 
-// For UI presets (optional)
+// presets (optional)
 app.get("/api/presets", (_req, res) => {
   res.json({ names: ["balanced"] });
 });
-
 app.post("/api/presets/:name", (req, res) => {
   const name = req.params.name;
   if (name !== "balanced") return res.status(404).json({ error: "Unknown preset" });
@@ -34,10 +33,9 @@ app.post("/api/presets/:name", (req, res) => {
 
 /**
  * /api/spin
- * - Produces a base spin (+ optional free spins)
- * - If Ball Bonus is triggered, it DOES NOT auto-run it.
- *   Instead it returns ballBonusStart (locked grid + respinsLeft etc.)
- *   so the client can drive /api/ballbonus/step with the same SPIN button.
+ * - Base spin (+ optional auto scatter-free-spins)
+ * - If Ball bonus triggers -> returns ballBonusStart
+ * - If Lombardy triggers -> returns lombardyStart (6 free spins queued)
  */
 app.post("/api/spin", (req, res) => {
   const cfg: SlotConfig = (req.body?.config as SlotConfig) ?? currentConfig;
@@ -52,11 +50,21 @@ app.post("/api/spin", (req, res) => {
     cap: { applied: false, maxAllowed: Infinity, originalTotal: totalWin }
   };
 
-  // If base triggers Ball Bonus, start it and skip auto-playing free spins (bonus takes priority).
+  // Start ball bonus if triggered (do NOT auto-run)
   if (base.triggeredBallBonus) {
     envelope.ballBonusStart = startBallBonus(cfg, rng, base.grid);
-  } else if (base.triggeredFreeSpins) {
-    // Free spins (auto-play), but if Ball Bonus triggers during FS, interrupt and return the bonus start.
+  }
+
+  // Start Lombardy queue if triggered
+  if (base.triggeredLombardyBonus) {
+    envelope.lombardyStart = { spinsLeft: cfg.bonuses.lombardy.spins };
+  }
+
+  // Only auto-play scatter free spins if no other live bonus is pending
+  const blockAuto =
+    !!envelope.ballBonusStart || !!envelope.lombardyStart;
+
+  if (!blockAuto && base.triggeredFreeSpins) {
     envelope.freeSpins = [];
     let sticky: boolean[][] | undefined = undefined;
 
@@ -71,10 +79,14 @@ app.post("/api/spin", (req, res) => {
         envelope.ballBonusStart = startBallBonus(cfg, rng, fr.grid);
         break;
       }
+      if (fr.triggeredLombardyBonus) {
+        envelope.lombardyStart = { spinsLeft: cfg.bonuses.lombardy.spins };
+        break;
+      }
     }
   }
 
-  // Max win cap
+  // Cap logic
   const maxWinMultiplier = cfg.maxWinMultiplier ?? 0;
   const capMaxAllowed = maxWinMultiplier > 0 ? maxWinMultiplier * base.totalBet : Infinity;
 
@@ -84,9 +96,8 @@ app.post("/api/spin", (req, res) => {
     originalTotal: totalWin
   };
 
-  // ✅ If a Ball Bonus is pending, DO NOT cap yet (final total unknown).
-  // The /api/ballbonus/collect endpoint will apply the cap across the whole round.
-  if (!envelope.ballBonusStart && maxWinMultiplier > 0 && totalWin > capMaxAllowed) {
+  // If live bonus pending, cap later during /collect or /lombardy steps
+  if (!envelope.ballBonusStart && !envelope.lombardyStart && maxWinMultiplier > 0 && totalWin > capMaxAllowed) {
     cap.applied = true;
     totalWin = capMaxAllowed;
   }
@@ -103,8 +114,7 @@ app.post("/api/simulate", (req, res) => {
   res.json(simulate(cfg, rng, spins));
 });
 
-/** Live Hold-&-Spin endpoints */
-
+// Ball bonus endpoints (already live)
 app.post("/api/ballbonus/start", (req, res) => {
   const cfg: SlotConfig = (req.body?.config as SlotConfig) ?? currentConfig;
   const triggerGrid = req.body?.triggerGrid;
@@ -128,6 +138,86 @@ app.post("/api/ballbonus/collect", (req, res) => {
   if (!locked) return res.status(400).json({ error: "Missing locked grid" });
 
   return res.json(collectBallBonus(cfg, rng, locked, roundWinSoFar, totalBet));
+});
+
+/**
+ * Lombardy bonus step:
+ * - consumes 1 free spin
+ * - spins with boosted wild odds
+ * - retrigger adds +6 spins
+ * - can also trigger Ball Bonus and return ballBonusStart (client should pause Lombardy and play ball bonus)
+ */
+app.post("/api/lombardy/step", (req, res) => {
+  const cfg: SlotConfig = (req.body?.config as SlotConfig) ?? currentConfig;
+  const state = req.body?.state as LombardyState | undefined;
+
+  const roundWinSoFar = Number(req.body?.roundWinSoFar ?? 0);
+  const totalBet = Number(req.body?.totalBet ?? 0);
+
+  if (!state || typeof state.spinsLeft !== "number") {
+    return res.status(400).json({ error: "Missing state" });
+  }
+  if (state.spinsLeft <= 0) {
+    return res.status(400).json({ error: "No Lombardy spins left" });
+  }
+
+  const spinRes = spinOnce(cfg, rng, {
+    freeSpin: true,
+    stickyMask: state.stickyMask,
+    wildBoostFactor: cfg.bonuses.lombardy.wildBoostFactor
+  });
+
+  // consume 1 spin
+  let spinsLeft = state.spinsLeft - 1;
+
+  // retrigger adds +6
+  let awardedSpins = 0;
+  if (spinRes.triggeredLombardyBonus) {
+    awardedSpins = cfg.bonuses.lombardy.spins;
+    spinsLeft += awardedSpins;
+  }
+
+  const nextState: LombardyState = {
+    spinsLeft,
+    stickyMask: spinRes.stickyWildMask
+  };
+
+  // apply cap incrementally
+  const maxWinMultiplier = cfg.maxWinMultiplier ?? 0;
+  const maxAllowed = maxWinMultiplier > 0 ? maxWinMultiplier * totalBet : Infinity;
+  const originalTotal = roundWinSoFar + spinRes.spinWin;
+
+  let totalWin = originalTotal;
+  let applied = false;
+
+  if (maxWinMultiplier > 0 && totalWin > maxAllowed) {
+    applied = true;
+    totalWin = maxAllowed;
+  }
+
+  const creditedSpinWin = Math.max(0, totalWin - roundWinSoFar);
+
+  const cap: CapInfo = {
+    applied,
+    maxAllowed,
+    originalTotal
+  };
+
+  // Ball bonus can interrupt Lombardy
+  const out: LombardyStepResponse = {
+    spin: spinRes,
+    state: nextState,
+    awardedSpins,
+    creditedSpinWin,
+    totalWin,
+    cap
+  };
+
+  if (spinRes.triggeredBallBonus) {
+    out.ballBonusStart = startBallBonus(cfg, rng, spinRes.grid);
+  }
+
+  res.json(out);
 });
 
 app.listen(8080, () => {

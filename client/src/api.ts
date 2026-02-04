@@ -1,4 +1,4 @@
-import type { SlotConfig,SpinEnvelope, SimStats, BallBonusState, BallBonusCollectResult, Grid } from "./types.ts";
+import type { SlotConfig,SpinEnvelope, SimStats, BallBonusState, BallBonusCollectResult, Grid, LombardyStepResponse, LombardyState } from "./types.ts";
 
 export async function getConfig(): Promise<SlotConfig> {
   const r = await fetch("/api/config");
@@ -84,3 +84,18 @@ export async function collectBallBonus(
   return r.json();
 }
 
+
+export async function lombardyStep(
+  state: LombardyState,
+  roundWinSoFar: number,
+  totalBet: number,
+  cfg?: SlotConfig
+): Promise<LombardyStepResponse> {
+  const r = await fetch("/api/lombardy/step", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ state, roundWinSoFar, totalBet, config: cfg })
+  });
+  if (!r.ok) throw new Error("Lombardy step failed");
+  return r.json();
+}

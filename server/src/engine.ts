@@ -101,13 +101,20 @@ function sumBallUnits(grid: Grid): number {
 export function spinOnce(
   cfg: SlotConfig,
   rng: () => number,
-  opts?: { freeSpin?: boolean; stickyMask?: boolean[][] }
+  opts?: { freeSpin?: boolean; stickyMask?: boolean[][]; wildBoostFactor?: number }
 ): SpinResult {
   const sm = symbolMap(cfg);
   const wildId = cfg.symbols.find((s) => s.isWild)?.id;
   const { denom, betPerLine, enabledPaylines, totalBet } = getBetting(cfg);
 
   const mode = cfg.mode ?? "weights";
+
+  // ✅ Allow custom wild boost (Lombardy bonus uses this)
+  const wildBoost =
+    opts?.wildBoostFactor ?? cfg.bonuses.freeSpins.wildBoostFactor;
+
+  // Lombardy (Joker) trigger symbol
+  const lombardyId = cfg.bonuses?.lombardy?.triggerSymbol; // e.g. "JOKER"
 
   // --- Generate grid ---
   let grid: Grid = Array.from({ length: cfg.reels }, (_, reelIndex) => {
@@ -118,7 +125,7 @@ export function spinOnce(
       const stop = pickFromStrip(strip, rng, {
         freeSpin: !!opts?.freeSpin,
         wildId,
-        wildBoostFactor: cfg.bonuses.freeSpins.wildBoostFactor
+        wildBoostFactor: wildBoost
       });
 
       for (let row = 0; row < cfg.rows; row++) {
@@ -134,8 +141,8 @@ export function spinOnce(
       const baseWeights = cfg.reelWeights[reelIndex];
       const weights = { ...baseWeights };
 
-      if (opts?.freeSpin && wildId && weights[wildId] != null) {
-        weights[wildId] = weights[wildId] * cfg.bonuses.freeSpins.wildBoostFactor;
+      if (opts?.freeSpin && wildId && weights[wildId] != null && wildBoost > 1) {
+        weights[wildId] = weights[wildId] * wildBoost;
       }
 
       for (let row = 0; row < cfg.rows; row++) {
@@ -185,14 +192,18 @@ export function spinOnce(
     stickyWildMaskOut = mask;
   }
 
-  // --- Count scatters/balls ---
+  // --- Count scatters/balls/jokers ---
   let scatterCount = 0;
   let ballCount = 0;
+  let lombardyCount = 0;
+
   for (let r = 0; r < cfg.reels; r++) {
     for (let row = 0; row < cfg.rows; row++) {
-      const def = sm[grid[r][row].symbolId];
+      const id = grid[r][row].symbolId;
+      const def = sm[id];
       if (def?.isScatter) scatterCount++;
       if (def?.isBall) ballCount++;
+      if (lombardyId && id === lombardyId) lombardyCount++;
     }
   }
 
@@ -200,10 +211,10 @@ export function spinOnce(
   let scatterWin = 0;
   const scatterId = cfg.bonuses.freeSpins.triggerSymbol;
   const scatterDef = sm[scatterId];
+
   if (scatterDef?.scatterPayouts && scatterCount >= 3) {
-    const mult = scatterDef.scatterPayouts[
-      String(Math.min(5, scatterCount)) as "3" | "4" | "5"
-    ] ?? 0;
+    const mult =
+      scatterDef.scatterPayouts[String(Math.min(5, scatterCount)) as "3" | "4" | "5"] ?? 0;
 
     const paysOn = cfg.scatterPaysOn ?? "totalBet";
     const base = paysOn === "totalBet" ? totalBet : denom * betPerLine;
@@ -223,11 +234,16 @@ export function spinOnce(
     for (const [reel, row] of coords) {
       const def = sm[grid[reel][row].symbolId];
       if (!def) continue;
+
+      // ✅ specials don't define the target
       if (def.isScatter || def.isBall) continue;
+      if (lombardyId && def.id === lombardyId) continue;
       if (def.isWild) continue;
+
       target = def;
       break;
     }
+
     if (!target && wildDef?.payouts) target = wildDef;
     if (!target?.payouts) continue;
 
@@ -237,7 +253,10 @@ export function spinOnce(
     for (const [reel, row] of coords) {
       const def = sm[grid[reel][row].symbolId];
       if (!def) break;
+
+      // ✅ specials break the line
       if (def.isScatter || def.isBall) break;
+      if (lombardyId && def.id === lombardyId) break;
 
       const isWild = !!wildId && def.id === wildId;
 
@@ -257,6 +276,7 @@ export function spinOnce(
 
       let multiplierApplied = 1;
       const wf = cfg.wildFeatures;
+
       if (wf.wildMultiplier > 1 && wildsUsed > 0) {
         multiplierApplied =
           wf.wildMultiplierMode === "perWild"
@@ -282,6 +302,10 @@ export function spinOnce(
   const lineWinTotal = lineWins.reduce((s, w) => s + w.payout, 0);
   const spinWin = lineWinTotal + scatterWin;
 
+  const lombardyCfg = cfg.bonuses?.lombardy;
+  const triggeredLombardyBonus =
+    !!lombardyCfg && !!lombardyId && lombardyCount >= lombardyCfg.count;
+
   return {
     grid,
     lineWins,
@@ -293,7 +317,11 @@ export function spinOnce(
     totalBet,
     triggeredFreeSpins: scatterCount >= cfg.bonuses.freeSpins.count,
     triggeredBallBonus: ballCount >= cfg.bonuses.ballBonus.count,
-    stickyWildMask: stickyWildMaskOut
+    stickyWildMask: stickyWildMaskOut,
+
+    // ✅ Lombardy (3 Jokers) trigger support
+    lombardyCount,
+    triggeredLombardyBonus
   };
 }
 

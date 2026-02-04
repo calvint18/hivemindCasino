@@ -47,6 +47,7 @@ export interface SlotConfig {
       jackpots?: { minor: number; major: number; extreme: number };
       jackpotChances?: { minor: number; major: number; extreme: number };
     };
+    lombardy: LombardyBonusConfig;
   };
 
   wildFeatures: WildFeaturesConfig;
@@ -80,6 +81,9 @@ export interface SpinResult {
   totalBet: number;
   triggeredFreeSpins: boolean;
   triggeredBallBonus: boolean;
+  lombardyCount: number;
+  triggeredLombardyBonus: boolean;
+
 }
 
 export interface BallBonusStep {
@@ -113,6 +117,8 @@ export interface SpinEnvelope {
 
   // (optional) you can keep legacy ballBonus if still defined elsewhere
   // ballBonus?: BallBonusResult;
+  lombardyStart?: LombardyState;
+
 }
 
 
@@ -128,12 +134,17 @@ export interface SimStats {
   hitRate: number;
   freeSpinsTriggers: number;
   ballBonusTriggers: number;
+
+  // ✅ NEW (optional so old server responses still work)
+  lombardyTriggers?: number;
+
   avgWin: number;
   stdDevWin: number;
   maxWin: number;
   percentiles: Record<string, number>;
   buckets: WinBucket[];
 }
+
 
 export interface BallBonusState {
   locked: Grid;
@@ -150,3 +161,26 @@ export interface BallBonusCollectResult {
   cap: CapInfo;
   locked: Grid;
 }
+
+export interface LombardyBonusConfig {
+  triggerSymbol: string;     // "JOKER"
+  count: number;             // 3
+  spins: number;             // 6
+  wildBoostFactor: number;   // e.g. 3 (wilds more likely)
+}
+
+export interface LombardyState {
+  spinsLeft: number;
+  stickyMask?: boolean[][];
+}
+
+export interface LombardyStepResponse {
+  spin: SpinResult;
+  state: LombardyState;
+  awardedSpins: number;      // +6 when retriggered, else 0
+  creditedSpinWin: number;   // after cap
+  totalWin: number;          // after cap
+  cap: CapInfo;
+  ballBonusStart?: BallBonusState; // if 6-ball triggers during free spins
+}
+

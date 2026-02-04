@@ -80,6 +80,7 @@ export interface SlotConfig {
   bonuses: {
     freeSpins: FreeSpinsConfig;
     ballBonus: BallBonusConfig;
+    lombardy: LombardyBonusConfig
   };
 
   wildFeatures: WildFeaturesConfig;
@@ -131,6 +132,9 @@ export interface SpinResult {
 
   /** For sticky wilds during free spins */
   stickyWildMask?: boolean[][];
+  lombardyCount: number;
+  triggeredLombardyBonus: boolean;
+
 }
 
 export interface BallBonusStep {
@@ -159,6 +163,7 @@ export interface SpinEnvelope {
   totalWin: number;
   cap: CapInfo;
   totalBet: number;
+  lombardyStart?: LombardyState;
 }
 
 export interface WinBucket {
@@ -200,4 +205,26 @@ export interface BallBonusCollectResult {
   finalTotalWin: number; // round win after applying cap
   cap: CapInfo;
   locked: Grid;
+}
+
+export interface LombardyBonusConfig {
+  triggerSymbol: string;     // "JOKER"
+  count: number;             // 3
+  spins: number;             // 6
+  wildBoostFactor: number;   // e.g. 3 (wilds more likely)
+}
+
+export interface LombardyState {
+  spinsLeft: number;
+  stickyMask?: boolean[][];
+}
+
+export interface LombardyStepResponse {
+  spin: SpinResult;
+  state: LombardyState;
+  awardedSpins: number;      // +6 when retriggered, else 0
+  creditedSpinWin: number;   // after cap
+  totalWin: number;          // after cap
+  cap: CapInfo;
+  ballBonusStart?: BallBonusState; // if 6-ball triggers during free spins
 }

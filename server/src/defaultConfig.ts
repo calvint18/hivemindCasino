@@ -1,6 +1,6 @@
 import { SlotConfig } from "./types";
 
-const baseWeights = { PATS: 8, PHI: 8, DIGGS: 10, DARNOLD: 10, JSN: 10, MAYE: 3, BONUS: 2, BALL: 2 };
+const baseWeights = { PATS: 8, PHI: 8, DIGGS: 10, DARNOLD: 10, JSN: 10, MAYE: 3, BONUS: 2, BALL: 2 , JOKER: 2};
 
 function weightsToStrip(w: Record<string, number>): string[] {
   const strip: string[] = [];
@@ -28,7 +28,10 @@ export const defaultConfig: SlotConfig = {
     // BONUS is a scatter AND pays as a scatter:
     { id: "BONUS", label: "Bonus (Scatter)", isScatter: true, scatterPayouts: { "3": 2, "4": 10, "5": 50 } },
 
-    { id: "BALL", label: "Money Ball", isBall: true, ballValue: { min: 1, max: 50 } }
+    { id: "BALL", label: "Money Ball", isBall: true, ballValue: { min: 1, max: 50 } },
+
+    {id: "JOKER", label: "Joker"}
+    
   ],
 
   reelWeights: Array.from({ length: 5 }, () => ({ ...baseWeights })),
@@ -51,7 +54,14 @@ export const defaultConfig: SlotConfig = {
       ballDropChance: 0.08,
       jackpots: { minor: 100, major: 500, extreme: 5000 },
       jackpotChances: { minor: 0.02, major: 0.004, extreme: 0.0005 }
+    },
+    lombardy: {
+      triggerSymbol: "JOKER",
+      count: 3,
+      spins: 6,
+      wildBoostFactor: 2
     }
+
   },
 
   wildFeatures: {
@@ -73,3 +83,4 @@ export const defaultConfig: SlotConfig = {
   rtpTarget: 0.95,
   maxWinMultiplier: 5000
 };
+

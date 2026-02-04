@@ -4,14 +4,33 @@ import WeightsEditor from "./components/WeightsEditor";
 import ConfigPanel from "./components/ConfigPanel";
 import BetControls from "./components/BetControls";
 import Paytable from "./components/Paytable";
-import type { BallBonusCollectResult, BallBonusState, Grid, SimStats, SlotConfig, SpinEnvelope } from "./types";
-import { collectBallBonus, getConfig, saveConfig, simulate, spin, stepBallBonus } from "./api";
 
-function buildHighlights(cfg: SlotConfig, spinRes: SpinEnvelope | null): Set<string> {
+import type {
+  BallBonusCollectResult,
+  BallBonusState,
+  Grid,
+  LombardyState,
+  SimStats,
+  SlotConfig,
+  SpinEnvelope,
+  SpinResult
+} from "./types";
+
+import {
+  collectBallBonus,
+  getConfig,
+  lombardyStep,
+  saveConfig,
+  simulate,
+  spin,
+  stepBallBonus
+} from "./api";
+
+function buildHighlightsFromSpin(cfg: SlotConfig, spinRes: SpinResult | null): Set<string> {
   const set = new Set<string>();
   if (!spinRes) return set;
 
-  for (const w of spinRes.base.lineWins) {
+  for (const w of spinRes.lineWins) {
     const coords = cfg.paylines[w.paylineIndex];
     for (let i = 0; i < w.count; i++) {
       const [reel, row] = coords[i];
@@ -52,13 +71,19 @@ function scalePayouts(cfg: SlotConfig, factor: number): SlotConfig {
 
 export default function App() {
   const [cfg, setCfg] = useState<SlotConfig | null>(null);
-  const [spinRes, setSpinRes] = useState<SpinEnvelope | null>(null);
+  const [spinEnv, setSpinEnv] = useState<SpinEnvelope | null>(null);
 
-  // One grid rendered for both normal + bonus mode
+  // Most recent spin result used to render line highlights + counts for the current grid
+  const [lastSpin, setLastSpin] = useState<SpinResult | null>(null);
+
+  // One grid rendered for both normal + bonus modes
   const [displayGrid, setDisplayGrid] = useState<Grid | null>(null);
 
-  // Live Hold-&-Spin state driven by SPIN button
+  // Live Hold-&-Spin state driven by button
   const [ballState, setBallState] = useState<BallBonusState | null>(null);
+
+  // Lombardy (Joker) free spins queue
+  const [lombardy, setLombardy] = useState<LombardyState | null>(null);
 
   // After collect, keep the board frozen, but show collected summary
   const [collected, setCollected] = useState<BallBonusCollectResult | null>(null);
@@ -69,9 +94,7 @@ export default function App() {
 
   useEffect(() => {
     getConfig()
-      .then((c) => {
-        setCfg(c);
-      })
+      .then((c) => setCfg(c))
       .catch((e: unknown) => setStatus(String(e)));
   }, []);
 
@@ -80,58 +103,68 @@ export default function App() {
     const wild = cfg.symbols.find((s) => s.isWild)?.id ?? "—";
     const scatter = cfg.bonuses.freeSpins.triggerSymbol;
     const ball = cfg.bonuses.ballBonus.triggerSymbol;
+    const lomb = cfg.bonuses.lombardy?.triggerSymbol ?? "JOKER";
     const mode = cfg.mode ?? "weights";
-    return `Mode: ${mode} | Wild: ${wild} | Scatter: ${scatter} | Ball: ${ball}`;
+    return `Mode: ${mode} | Wild: ${wild} | Scatter: ${scatter} | Ball: ${ball} | Lombardy: ${lomb}`;
   }, [cfg]);
+
+  const spinButtonLabel = useMemo(() => {
+    if (ballState) return ballState.isComplete ? "COLLECT" : `RESPIN (${ballState.respinsLeft})`;
+    if (lombardy) return `FREE SPIN (${lombardy.spinsLeft})`;
+    return "SPIN";
+  }, [ballState, lombardy]);
 
   const gridTitle = useMemo(() => {
     if (!cfg) return "";
     if (ballState) {
-      if (ballState.isComplete) return `💰 Money Ball Bonus COMPLETE — press COLLECT`;
+      if (ballState.isComplete) return "💰 Money Ball Bonus COMPLETE — press COLLECT";
       return `💰 Money Ball Bonus — Respins left: ${ballState.respinsLeft} (Running: $${ballState.runningPayout.toFixed(2)})`;
     }
+    if (lombardy) return `🏆 Lombardy Bonus — Free Spins left: ${lombardy.spinsLeft}`;
     if (collected) {
       return `✅ Collected $${collected.payoutApplied.toFixed(2)} (raw $${collected.payout.toFixed(2)})`;
     }
-    return "Base Spin (winning cells highlighted)";
-  }, [cfg, ballState, collected]);
-
-  const spinButtonLabel = useMemo(() => {
-    if (ballState) return ballState.isComplete ? "COLLECT" : `RESPIN (${ballState.respinsLeft})`;
-    return "SPIN";
-  }, [ballState]);
+    return "Spin (winning cells highlighted)";
+  }, [cfg, ballState, lombardy, collected]);
 
   const highlights = useMemo(() => {
     if (!cfg) return new Set<string>();
+
+    // During ball bonus: highlight balls
     if (ballState?.locked) return highlightBalls(ballState.locked, cfg.bonuses.ballBonus.triggerSymbol);
+
+    // After collect: keep highlighting balls on frozen grid
     if (displayGrid && collected) return highlightBalls(displayGrid, cfg.bonuses.ballBonus.triggerSymbol);
-    return buildHighlights(cfg, spinRes);
-  }, [cfg, ballState, displayGrid, collected, spinRes]);
+
+    // Otherwise: highlight the most recent line wins
+    return buildHighlightsFromSpin(cfg, lastSpin);
+  }, [cfg, ballState, displayGrid, collected, lastSpin]);
 
   async function handleSpinButton() {
     if (!cfg) return;
 
-    // --- BONUS MODE (same button) ---
+    // --------------------------------
+    // 1) BALL BONUS MODE
+    // --------------------------------
     if (ballState) {
-      // ✅ COLLECT should NOT step/spin and should NOT change displayGrid
+      // COLLECT must NOT step/spin and must NOT change displayGrid
       if (ballState.isComplete) {
         try {
           setStatus("Collecting…");
 
           const res = await collectBallBonus(
             ballState.locked,
-            spinRes?.totalWin ?? 0,
-            spinRes?.totalBet ?? 0,
+            spinEnv?.totalWin ?? 0,
+            spinEnv?.totalBet ?? 0,
             cfg
           );
 
           setCollected(res);
           setBallState(null);
 
-          // Update totals shown (server returns finalTotalWin + cap)
-          setSpinRes((prev) => (prev ? { ...prev, totalWin: res.finalTotalWin, cap: res.cap } : prev));
+          // Update totals shown
+          setSpinEnv((prev) => (prev ? { ...prev, totalWin: res.finalTotalWin, cap: res.cap } : prev));
 
-          // DO NOT change displayGrid (keeps board frozen exactly as requested)
           setStatus("");
         } catch (e: unknown) {
           setStatus(String(e));
@@ -139,7 +172,7 @@ export default function App() {
         return;
       }
 
-      // ✅ RESPIN: call /step and update board
+      // RESPIN
       try {
         setStatus("Respin…");
         const next = await stepBallBonus(ballState, cfg);
@@ -152,18 +185,67 @@ export default function App() {
       return;
     }
 
-    // --- NORMAL SPIN MODE ---
+    // --------------------------------
+    // 2) LOMBARDY MODE
+    // --------------------------------
+    if (lombardy) {
+      try {
+        setStatus("Free spin…");
+
+        const resp = await lombardyStep(
+          lombardy,
+          spinEnv?.totalWin ?? 0,
+          spinEnv?.totalBet ?? 0,
+          cfg
+        );
+
+        // Show this free spin grid + line highlights
+        setLastSpin(resp.spin);
+        setDisplayGrid(resp.spin.grid);
+
+        // Update running total + cap
+        setSpinEnv((prev) => (prev ? { ...prev, totalWin: resp.totalWin, cap: resp.cap } : prev));
+
+        // Update queue (retrigger is already included in resp.state.spinsLeft)
+        setLombardy(resp.state.spinsLeft > 0 ? resp.state : null);
+
+        // If ball bonus triggers during lombardy, interrupt lombardy and start ball
+        if (resp.ballBonusStart) {
+          setBallState(resp.ballBonusStart);
+          setDisplayGrid(resp.ballBonusStart.locked);
+        }
+
+        // Status message (optional)
+        if (resp.awardedSpins > 0) {
+          setStatus(`Lombardy retrigger! +${resp.awardedSpins} spins ✅`);
+          setTimeout(() => setStatus(""), 900);
+        } else {
+          setStatus("");
+        }
+      } catch (e: unknown) {
+        setStatus(String(e));
+      }
+      return;
+    }
+
+    // --------------------------------
+    // 3) NORMAL SPIN MODE
+    // --------------------------------
     try {
       setStatus("Spinning…");
       const r = await spin(cfg);
 
-      setSpinRes(r);
+      setSpinEnv(r);
       setCollected(null);
 
-      // show base grid by default
+      // Show base grid + line highlights
+      setLastSpin(r.base);
       setDisplayGrid(r.base.grid);
 
-      // If ball bonus triggered, enter bonus mode and swap grid to locked bonus grid
+      // Start Lombardy queue if triggered
+      setLombardy(r.lombardyStart ?? null);
+
+      // Start ball bonus if triggered (takes over the board)
       if (r.ballBonusStart) {
         setBallState(r.ballBonusStart);
         setDisplayGrid(r.ballBonusStart.locked);
@@ -196,10 +278,7 @@ export default function App() {
           <BetControls cfg={cfg} onChange={setCfg} />
 
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <button
-              onClick={handleSpinButton}
-              style={{ padding: "10px 14px", borderRadius: 10, fontWeight: 900 }}
-            >
+            <button onClick={handleSpinButton} style={{ padding: "10px 14px", borderRadius: 10, fontWeight: 900 }}>
               {spinButtonLabel}
             </button>
 
@@ -229,30 +308,38 @@ export default function App() {
               <div style={{ border: "1px solid #333", borderRadius: 12, padding: 12 }}>
                 <div style={{ fontWeight: 900 }}>Round Summary</div>
 
-                <div>Total Bet: <b>${(spinRes?.totalBet ?? 0).toFixed(2)}</b></div>
-                <div>Total Win: <b>${(spinRes?.totalWin ?? 0).toFixed(2)}</b></div>
+                <div>Total Bet: <b>${(spinEnv?.totalBet ?? 0).toFixed(2)}</b></div>
+                <div>Total Win: <b>${(spinEnv?.totalWin ?? 0).toFixed(2)}</b></div>
 
-                {spinRes?.cap?.applied && (
+                {spinEnv?.cap?.applied && (
                   <div style={{ marginTop: 6, color: "#f5c542", fontWeight: 900 }}>
-                    CAPPED: was ${spinRes.cap.originalTotal.toFixed(2)} → max ${spinRes.cap.maxAllowed.toFixed(2)}
+                    CAPPED: was ${spinEnv.cap.originalTotal.toFixed(2)} → max ${spinEnv.cap.maxAllowed.toFixed(2)}
                   </div>
                 )}
 
-                {!ballState && spinRes?.base && (
+                {!ballState && lastSpin && (
                   <div style={{ marginTop: 8 }}>
-                    <div>Line wins: ${spinRes.base.lineWinTotal.toFixed(2)}</div>
-                    <div>
-                      Scatter win: ${spinRes.base.scatterWin.toFixed(2)} (scatters: {spinRes.base.scatterCount})
-                    </div>
-                    <div>
-                      Ball trigger count: {spinRes.base.ballCount} {spinRes.base.triggeredBallBonus ? "✅" : ""}
-                    </div>
+                    <div>Line wins: ${lastSpin.lineWinTotal.toFixed(2)}</div>
+                    <div>Scatter win: ${lastSpin.scatterWin.toFixed(2)} (scatters: {lastSpin.scatterCount})</div>
+                    <div>Ball count: {lastSpin.ballCount} {lastSpin.triggeredBallBonus ? "✅" : ""}</div>
+
+                    {typeof lastSpin.lombardyCount === "number" && (
+                      <div>Jokers: {lastSpin.lombardyCount} {lastSpin.triggeredLombardyBonus ? "🏆" : ""}</div>
+                    )}
+                  </div>
+                )}
+
+                {lombardy && !ballState && (
+                  <div style={{ marginTop: 10 }}>
+                    <div style={{ fontWeight: 900 }}>🏆 Lombardy Bonus</div>
+                    <div>Free spins left: <b>{lombardy.spinsLeft}</b></div>
+                    <div style={{ opacity: 0.85 }}>Wild boost: {cfg.bonuses.lombardy.wildBoostFactor}x</div>
                   </div>
                 )}
 
                 {ballState && (
-                  <div style={{ marginTop: 8 }}>
-                    <div style={{ fontWeight: 900 }}>Money Ball Bonus</div>
+                  <div style={{ marginTop: 10 }}>
+                    <div style={{ fontWeight: 900 }}>💰 Money Ball Bonus</div>
                     <div>Respins left: <b>{ballState.respinsLeft}</b></div>
                     <div>New balls this respin: <b>{ballState.newBallsThisSpin}</b></div>
                     <div>Running: <b>${ballState.runningPayout.toFixed(2)}</b></div>
@@ -265,26 +352,13 @@ export default function App() {
                 )}
 
                 {collected && !ballState && (
-                  <div style={{ marginTop: 8 }}>
+                  <div style={{ marginTop: 10 }}>
                     <div style={{ fontWeight: 900 }}>Collected</div>
                     <div>Bonus payout applied: <b>${collected.payoutApplied.toFixed(2)}</b></div>
                     <div style={{ opacity: 0.85 }}>Raw bonus payout: ${collected.payout.toFixed(2)}</div>
                   </div>
                 )}
               </div>
-
-              {spinRes?.freeSpins && (
-                <div style={{ border: "1px solid #333", borderRadius: 12, padding: 12 }}>
-                  <div style={{ fontWeight: 900 }}>🎁 Free Spins</div>
-                  <div>
-                    Played: <b>{spinRes.freeSpins.length}</b> / {cfg.bonuses.freeSpins.spins}
-                  </div>
-                  <div style={{ opacity: 0.85 }}>
-                    Wild boost: {cfg.bonuses.freeSpins.wildBoostFactor}x • Sticky wilds:{" "}
-                    {cfg.wildFeatures.stickyWildsInFreeSpins ? "ON" : "OFF"}
-                  </div>
-                </div>
-              )}
             </>
           ) : (
             <div style={{ opacity: 0.75 }}>Click SPIN to start.</div>
@@ -339,19 +413,18 @@ export default function App() {
             </div>
 
             {simStats ? (
-              <div style={{ display: "grid", gap: 10 }}>
-                <div style={{ display: "grid", gap: 6 }}>
-                  <div>Spins: {simStats.spins.toLocaleString()}</div>
-                  <div>Total bet/spin: ${simStats.totalBetPerSpin.toFixed(2)}</div>
-                  <div>
-                    <b>RTP:</b> {(simStats.rtp * 100).toFixed(2)}% (target {((cfg.rtpTarget ?? 0.95) * 100).toFixed(2)}%)
-                  </div>
-                  <div><b>Hit Rate:</b> {(simStats.hitRate * 100).toFixed(2)}%</div>
-                  <div>Free Spins triggers: {simStats.freeSpinsTriggers}</div>
-                  <div>Ball Bonus triggers: {simStats.ballBonusTriggers}</div>
-                  <div>Std dev (volatility): ${simStats.stdDevWin.toFixed(4)}</div>
-                  <div>Max win observed: ${simStats.maxWin.toFixed(2)}</div>
-                </div>
+              <div style={{ display: "grid", gap: 6 }}>
+                <div>Spins: {simStats.spins.toLocaleString()}</div>
+                <div>Total bet/spin: ${simStats.totalBetPerSpin.toFixed(2)}</div>
+                <div><b>RTP:</b> {(simStats.rtp * 100).toFixed(2)}%</div>
+                <div><b>Hit Rate:</b> {(simStats.hitRate * 100).toFixed(2)}%</div>
+                <div>Free Spins triggers: {simStats.freeSpinsTriggers}</div>
+                <div>Ball Bonus triggers: {simStats.ballBonusTriggers}</div>
+                {typeof simStats.lombardyTriggers === "number" && (
+                  <div>Lombardy triggers: {simStats.lombardyTriggers}</div>
+                )}
+                <div>Std dev (volatility): ${simStats.stdDevWin.toFixed(4)}</div>
+                <div>Max win observed: ${simStats.maxWin.toFixed(2)}</div>
               </div>
             ) : (
               <div style={{ opacity: 0.7 }}>Run a simulation to see RTP / volatility / bonus frequency.</div>
