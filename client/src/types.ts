@@ -82,7 +82,18 @@ export interface SpinResult {
   triggeredBallBonus: boolean;
 }
 
-export interface BallBonusResult { payout: number; locked: Grid; }
+export interface BallBonusStep {
+  respinsLeft: number;
+  locked: Grid;
+  newBallsThisSpin: number;
+}
+
+export interface BallBonusResult {
+  payout: number;
+  locked: Grid;
+  steps: BallBonusStep[];
+}
+
 
 export interface CapInfo {
   applied: boolean;
@@ -93,11 +104,18 @@ export interface CapInfo {
 export interface SpinEnvelope {
   base: SpinResult;
   freeSpins?: SpinResult[];
-  ballBonus?: BallBonusResult;
   totalWin: number;
-  cap: CapInfo;
   totalBet: number;
+  cap: CapInfo;
+
+  // ✅ new: pending Hold-&-Spin bonus start state (server no longer auto-runs it)
+  ballBonusStart?: BallBonusState;
+
+  // (optional) you can keep legacy ballBonus if still defined elsewhere
+  // ballBonus?: BallBonusResult;
 }
+
+
 
 export interface WinBucket { label: string; count: number; prob: number; }
 
@@ -115,4 +133,20 @@ export interface SimStats {
   maxWin: number;
   percentiles: Record<string, number>;
   buckets: WinBucket[];
+}
+
+export interface BallBonusState {
+  locked: Grid;
+  respinsLeft: number;
+  newBallsThisSpin: number;
+  runningPayout: number;
+  isComplete: boolean;
+}
+
+export interface BallBonusCollectResult {
+  payout: number;
+  payoutApplied: number;
+  finalTotalWin: number;
+  cap: CapInfo;
+  locked: Grid;
 }

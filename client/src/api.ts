@@ -1,4 +1,4 @@
-import type { SlotConfig, SpinEnvelope, SimStats } from "./types";
+import type { SlotConfig,SpinEnvelope, SimStats, BallBonusState, BallBonusCollectResult, Grid } from "./types.ts";
 
 export async function getConfig(): Promise<SlotConfig> {
   const r = await fetch("/api/config");
@@ -48,3 +48,39 @@ export async function applyPreset(name: string): Promise<SlotConfig> {
   if (!r.ok) throw new Error("Failed to apply preset");
   return r.json();
 }
+
+export async function startBallBonus(triggerGrid: Grid, cfg?: SlotConfig): Promise<BallBonusState> {
+  const r = await fetch("/api/ballbonus/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ triggerGrid, config: cfg })
+  });
+  if (!r.ok) throw new Error("Ball bonus start failed");
+  return r.json();
+}
+
+export async function stepBallBonus(state: BallBonusState, cfg?: SlotConfig): Promise<BallBonusState> {
+  const r = await fetch("/api/ballbonus/step", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ state, config: cfg })
+  });
+  if (!r.ok) throw new Error("Ball bonus step failed");
+  return r.json();
+}
+
+export async function collectBallBonus(
+  locked: Grid,
+  roundWinSoFar: number,
+  totalBet: number,
+  cfg?: SlotConfig
+): Promise<BallBonusCollectResult> {
+  const r = await fetch("/api/ballbonus/collect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ locked, roundWinSoFar, totalBet, config: cfg })
+  });
+  if (!r.ok) throw new Error("Ball bonus collect failed");
+  return r.json();
+}
+

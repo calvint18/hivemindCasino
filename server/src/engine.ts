@@ -1,5 +1,7 @@
-import {
+import type {
+  BallBonusCollectResult,
   BallBonusResult,
+  BallBonusState,
   Cell,
   Grid,
   LineWin,
@@ -34,7 +36,7 @@ function weightedPickIndex(rng: () => number, weights: number[]): number {
 }
 
 function symbolMap(cfg: SlotConfig): Record<string, SymbolDef> {
-  return Object.fromEntries(cfg.symbols.map(s => [s.id, s]));
+  return Object.fromEntries(cfg.symbols.map((s) => [s.id, s]));
 }
 
 function rollBallValue(rng: () => number, def: SymbolDef): number {
@@ -63,22 +65,46 @@ function pickFromStrip(
   if (!opts?.freeSpin || !opts.wildId || !opts.wildBoostFactor || opts.wildBoostFactor <= 1) {
     return randInt(rng, strip.length);
   }
-  const weights = strip.map(sym => (sym === opts.wildId ? opts.wildBoostFactor! : 1));
+  const weights = strip.map((sym) => (sym === opts.wildId ? opts.wildBoostFactor! : 1));
   return weightedPickIndex(rng, weights);
 }
 
 function cloneMask(reels: number, rows: number, src?: boolean[][]): boolean[][] {
   if (!src) return Array.from({ length: reels }, () => Array.from({ length: rows }, () => false));
-  return src.map(col => col.slice());
+  return src.map((col) => col.slice());
 }
 
+function cloneGrid(g: Grid): Grid {
+  return g.map((col) => col.map((c) => ({ ...c })));
+}
+
+function emptyLockedGrid(cfg: SlotConfig): Grid {
+  return Array.from({ length: cfg.reels }, () =>
+    Array.from({ length: cfg.rows }, () => ({ symbolId: "EMPTY" }))
+  );
+}
+
+function sumBallUnits(grid: Grid): number {
+  let units = 0;
+  for (let r = 0; r < grid.length; r++) {
+    for (let row = 0; row < grid[r].length; row++) {
+      units += grid[r][row].ballValue ?? 0;
+    }
+  }
+  return units;
+}
+
+/** ---------------------------
+ *  Base spin
+ *  ---------------------------
+ */
 export function spinOnce(
   cfg: SlotConfig,
   rng: () => number,
   opts?: { freeSpin?: boolean; stickyMask?: boolean[][] }
 ): SpinResult {
   const sm = symbolMap(cfg);
-  const wildId = cfg.symbols.find(s => s.isWild)?.id;
+  const wildId = cfg.symbols.find((s) => s.isWild)?.id;
   const { denom, betPerLine, enabledPaylines, totalBet } = getBetting(cfg);
 
   const mode = cfg.mode ?? "weights";
@@ -128,8 +154,7 @@ export function spinOnce(
   // --- Expanding wilds ---
   if (wildId && cfg.wildFeatures.expandingWildChance > 0) {
     for (let r = 0; r < cfg.reels; r++) {
-      // If any wild is present in this reel, maybe expand it
-      const hasWild = grid[r].some(c => c.symbolId === wildId);
+      const hasWild = grid[r].some((c) => c.symbolId === wildId);
       if (hasWild && rng() < cfg.wildFeatures.expandingWildChance) {
         for (let row = 0; row < cfg.rows; row++) {
           grid[r][row] = { symbolId: wildId };
@@ -138,7 +163,7 @@ export function spinOnce(
     }
   }
 
-  // --- Sticky wilds (only meaningful during free spins) ---
+  // --- Sticky wilds (free spins) ---
   let stickyWildMaskOut: boolean[][] | undefined = undefined;
   if (opts?.freeSpin && cfg.wildFeatures.stickyWildsInFreeSpins && wildId) {
     const mask = cloneMask(cfg.reels, cfg.rows, opts.stickyMask);
@@ -176,7 +201,9 @@ export function spinOnce(
   const scatterId = cfg.bonuses.freeSpins.triggerSymbol;
   const scatterDef = sm[scatterId];
   if (scatterDef?.scatterPayouts && scatterCount >= 3) {
-    const mult = scatterDef.scatterPayouts[String(Math.min(5, scatterCount)) as "3" | "4" | "5"] ?? 0;
+    const mult = scatterDef.scatterPayouts[
+      String(Math.min(5, scatterCount)) as "3" | "4" | "5"
+    ] ?? 0;
 
     const paysOn = cfg.scatterPaysOn ?? "totalBet";
     const base = paysOn === "totalBet" ? totalBet : denom * betPerLine;
@@ -270,7 +297,11 @@ export function spinOnce(
   };
 }
 
-export function runBallBonus(cfg: SlotConfig, rng: () => number): BallBonusResult {
+/** ---------------------------
+ *  LIVE Hold-&-Spin (for endpoints)
+ *  ---------------------------
+ */
+export function startBallBonus(cfg: SlotConfig, rng: () => number, triggerGrid: Grid): BallBonusState {
   const sm = symbolMap(cfg);
   const ballId = cfg.bonuses.ballBonus.triggerSymbol;
   const ballDef = sm[ballId];
@@ -278,35 +309,85 @@ export function runBallBonus(cfg: SlotConfig, rng: () => number): BallBonusResul
 
   const { denom, betPerLine } = getBetting(cfg);
 
-  const locked: Grid = Array.from({ length: cfg.reels }, () =>
-    Array.from({ length: cfg.rows }, () => ({ symbolId: "EMPTY" }))
-  );
+  const locked = emptyLockedGrid(cfg);
 
-  let respinsLeft = cfg.bonuses.ballBonus.respins;
-
-  while (respinsLeft > 0) {
-    let droppedAny = false;
-
-    for (let r = 0; r < cfg.reels; r++) {
-      for (let row = 0; row < cfg.rows; row++) {
-        if (locked[r][row].symbolId !== "EMPTY") continue;
-
-        if (rng() < cfg.bonuses.ballBonus.ballDropChance) {
-          locked[r][row] = { symbolId: ballId, ballValue: rollBallValue(rng, ballDef) };
-          droppedAny = true;
-        }
+  // Seed trigger balls (keep values if present)
+  for (let r = 0; r < cfg.reels; r++) {
+    for (let row = 0; row < cfg.rows; row++) {
+      const cell = triggerGrid?.[r]?.[row];
+      if (cell?.symbolId === ballId) {
+        locked[r][row] = {
+          symbolId: ballId,
+          ballValue: typeof cell.ballValue === "number" ? cell.ballValue : rollBallValue(rng, ballDef)
+        };
       }
     }
-
-    if (droppedAny) respinsLeft = cfg.bonuses.ballBonus.respins;
-    else respinsLeft--;
   }
 
-  let units = 0;
+  const runningPayout = sumBallUnits(locked) * denom * betPerLine;
+
+  return {
+    locked,
+    respinsLeft: cfg.bonuses.ballBonus.respins,
+    newBallsThisSpin: 0,
+    runningPayout,
+    isComplete: false
+  };
+}
+
+export function stepBallBonus(cfg: SlotConfig, rng: () => number, state: BallBonusState): BallBonusState {
+  if (state.isComplete || state.respinsLeft <= 0) return state;
+
+  const sm = symbolMap(cfg);
+  const ballId = cfg.bonuses.ballBonus.triggerSymbol;
+  const ballDef = sm[ballId];
+  if (!ballDef?.isBall) throw new Error("ballBonus.triggerSymbol must be a ball symbol");
+
+  const { denom, betPerLine } = getBetting(cfg);
+
+  const locked = cloneGrid(state.locked);
+
+  let droppedAny = false;
+  let newBallsThisSpin = 0;
+
   for (let r = 0; r < cfg.reels; r++) {
-    for (let row = 0; row < cfg.rows; row++) units += locked[r][row].ballValue ?? 0;
+    for (let row = 0; row < cfg.rows; row++) {
+      if (locked[r][row].symbolId !== "EMPTY") continue;
+
+      if (rng() < cfg.bonuses.ballBonus.ballDropChance) {
+        locked[r][row] = { symbolId: ballId, ballValue: rollBallValue(rng, ballDef) };
+        droppedAny = true;
+        newBallsThisSpin++;
+      }
+    }
   }
 
+  const respinsLeft = droppedAny ? cfg.bonuses.ballBonus.respins : Math.max(0, state.respinsLeft - 1);
+  const isComplete = respinsLeft === 0;
+
+  const runningPayout = sumBallUnits(locked) * denom * betPerLine;
+
+  return {
+    locked,
+    respinsLeft,
+    newBallsThisSpin,
+    runningPayout,
+    isComplete
+  };
+}
+
+export function collectBallBonus(
+  cfg: SlotConfig,
+  rng: () => number,
+  locked: Grid,
+  roundWinSoFar: number,
+  totalBet: number
+): BallBonusCollectResult {
+  const { denom, betPerLine } = getBetting(cfg);
+
+  let units = sumBallUnits(locked);
+
+  // Optional jackpots
   const j = cfg.bonuses.ballBonus.jackpots;
   const jc = cfg.bonuses.ballBonus.jackpotChances;
   if (j && jc) {
@@ -315,8 +396,56 @@ export function runBallBonus(cfg: SlotConfig, rng: () => number): BallBonusResul
     else if (rng() < jc.minor) units += j.minor;
   }
 
-  // Scale bonus with denom + betPerLine (common slot behavior)
   const payout = units * denom * betPerLine;
 
-  return { payout, locked };
+  // Apply max win cap across the whole round
+  const maxWinMultiplier = cfg.maxWinMultiplier ?? 0;
+  const maxAllowed = maxWinMultiplier > 0 ? maxWinMultiplier * totalBet : Infinity;
+  const originalTotal = roundWinSoFar + payout;
+
+  let payoutApplied = payout;
+  let finalTotalWin = originalTotal;
+  let applied = false;
+
+  if (maxWinMultiplier > 0 && originalTotal > maxAllowed) {
+    applied = true;
+    finalTotalWin = maxAllowed;
+    payoutApplied = Math.max(0, maxAllowed - roundWinSoFar);
+  }
+
+  return {
+    payout,
+    payoutApplied,
+    finalTotalWin,
+    cap: { applied, maxAllowed, originalTotal },
+    locked
+  };
+}
+
+/** ---------------------------
+ *  LEGACY: Full bonus in one call (kept so your current code still works)
+ *  ---------------------------
+ */
+export function runBallBonus(cfg: SlotConfig, rng: () => number, triggerGrid?: Grid): BallBonusResult {
+  const start = startBallBonus(cfg, rng, triggerGrid ?? emptyLockedGrid(cfg));
+
+  const steps: { respinsLeft: number; locked: Grid; newBallsThisSpin: number }[] = [];
+  let state = start;
+
+  steps.push({ respinsLeft: state.respinsLeft, locked: cloneGrid(state.locked), newBallsThisSpin: 0 });
+
+  while (!state.isComplete && state.respinsLeft > 0) {
+    const next = stepBallBonus(cfg, rng, state);
+    steps.push({
+      respinsLeft: next.respinsLeft,
+      locked: cloneGrid(next.locked),
+      newBallsThisSpin: next.newBallsThisSpin
+    });
+    state = next;
+  }
+
+  const { totalBet } = getBetting(cfg);
+  const collected = collectBallBonus(cfg, rng, state.locked, 0, totalBet);
+
+  return { payout: collected.payout, locked: state.locked, steps };
 }

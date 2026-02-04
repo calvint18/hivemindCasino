@@ -48,14 +48,16 @@ export function simulate(cfg: SlotConfig, rng: () => number, spins: number): Sim
 
         if (fr.triggeredBallBonus) {
           ballBonusTriggers++;
-          payout += runBallBonus(cfg, rng).payout;
+          payout += runBallBonus(cfg, rng, fr.grid).payout;
+
         }
       }
     }
 
     if (res.triggeredBallBonus) {
       ballBonusTriggers++;
-      payout += runBallBonus(cfg, rng).payout;
+      payout += runBallBonus(cfg, rng, res.grid).payout;
+
     }
 
     // cap (same as runtime cap)

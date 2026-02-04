@@ -1,9 +1,9 @@
 import express from "express";
 import cors from "cors";
 import { defaultConfig } from "./defaultConfig";
-import { runBallBonus, spinOnce } from "./engine";
+import { collectBallBonus, startBallBonus, stepBallBonus, spinOnce } from "./engine";
 import { simulate } from "./sim";
-import { CapInfo, SlotConfig, SpinEnvelope } from "./types";
+import type { CapInfo, SlotConfig, SpinEnvelope } from "./types";
 
 const app = express();
 app.use(cors());
@@ -20,10 +20,11 @@ app.post("/api/config", (req, res) => {
   res.json({ ok: true });
 });
 
-// For UI presets (optional; keep simple)
+// For UI presets (optional)
 app.get("/api/presets", (_req, res) => {
   res.json({ names: ["balanced"] });
 });
+
 app.post("/api/presets/:name", (req, res) => {
   const name = req.params.name;
   if (name !== "balanced") return res.status(404).json({ error: "Unknown preset" });
@@ -31,7 +32,13 @@ app.post("/api/presets/:name", (req, res) => {
   res.json(currentConfig);
 });
 
-// IMPORTANT: allow one-off config override in request body: { config?: SlotConfig }
+/**
+ * /api/spin
+ * - Produces a base spin (+ optional free spins)
+ * - If Ball Bonus is triggered, it DOES NOT auto-run it.
+ *   Instead it returns ballBonusStart (locked grid + respinsLeft etc.)
+ *   so the client can drive /api/ballbonus/step with the same SPIN button.
+ */
 app.post("/api/spin", (req, res) => {
   const cfg: SlotConfig = (req.body?.config as SlotConfig) ?? currentConfig;
 
@@ -45,8 +52,11 @@ app.post("/api/spin", (req, res) => {
     cap: { applied: false, maxAllowed: Infinity, originalTotal: totalWin }
   };
 
-  // Free spins
-  if (base.triggeredFreeSpins) {
+  // If base triggers Ball Bonus, start it and skip auto-playing free spins (bonus takes priority).
+  if (base.triggeredBallBonus) {
+    envelope.ballBonusStart = startBallBonus(cfg, rng, base.grid);
+  } else if (base.triggeredFreeSpins) {
+    // Free spins (auto-play), but if Ball Bonus triggers during FS, interrupt and return the bonus start.
     envelope.freeSpins = [];
     let sticky: boolean[][] | undefined = undefined;
 
@@ -58,35 +68,27 @@ app.post("/api/spin", (req, res) => {
       totalWin += fr.spinWin;
 
       if (fr.triggeredBallBonus) {
-        const bb = runBallBonus(cfg, rng);
-        envelope.ballBonus = bb;
-        totalWin += bb.payout;
+        envelope.ballBonusStart = startBallBonus(cfg, rng, fr.grid);
+        break;
       }
     }
   }
 
-  // Ball bonus from base spin
-  if (base.triggeredBallBonus) {
-    const bb = runBallBonus(cfg, rng);
-    envelope.ballBonus = bb;
-    totalWin += bb.payout;
-  }
-
-  // Max win cap (whole round)
+  // Max win cap
   const maxWinMultiplier = cfg.maxWinMultiplier ?? 0;
+  const capMaxAllowed = maxWinMultiplier > 0 ? maxWinMultiplier * base.totalBet : Infinity;
+
   const cap: CapInfo = {
     applied: false,
-    maxAllowed: Infinity,
+    maxAllowed: capMaxAllowed,
     originalTotal: totalWin
   };
 
-  if (maxWinMultiplier > 0) {
-    const maxAllowed = maxWinMultiplier * base.totalBet;
-    cap.maxAllowed = maxAllowed;
-    if (totalWin > maxAllowed) {
-      cap.applied = true;
-      totalWin = maxAllowed;
-    }
+  // ✅ If a Ball Bonus is pending, DO NOT cap yet (final total unknown).
+  // The /api/ballbonus/collect endpoint will apply the cap across the whole round.
+  if (!envelope.ballBonusStart && maxWinMultiplier > 0 && totalWin > capMaxAllowed) {
+    cap.applied = true;
+    totalWin = capMaxAllowed;
   }
 
   envelope.totalWin = totalWin;
@@ -99,6 +101,33 @@ app.post("/api/simulate", (req, res) => {
   const cfg: SlotConfig = (req.body?.config as SlotConfig) ?? currentConfig;
   const spins = Math.max(1, Math.min(2_000_000, Number(req.body?.spins ?? 100000)));
   res.json(simulate(cfg, rng, spins));
+});
+
+/** Live Hold-&-Spin endpoints */
+
+app.post("/api/ballbonus/start", (req, res) => {
+  const cfg: SlotConfig = (req.body?.config as SlotConfig) ?? currentConfig;
+  const triggerGrid = req.body?.triggerGrid;
+  if (!triggerGrid) return res.status(400).json({ error: "Missing triggerGrid" });
+  return res.json(startBallBonus(cfg, rng, triggerGrid));
+});
+
+app.post("/api/ballbonus/step", (req, res) => {
+  const cfg: SlotConfig = (req.body?.config as SlotConfig) ?? currentConfig;
+  const state = req.body?.state;
+  if (!state) return res.status(400).json({ error: "Missing state" });
+  return res.json(stepBallBonus(cfg, rng, state));
+});
+
+app.post("/api/ballbonus/collect", (req, res) => {
+  const cfg: SlotConfig = (req.body?.config as SlotConfig) ?? currentConfig;
+  const locked = req.body?.locked;
+  const roundWinSoFar = Number(req.body?.roundWinSoFar ?? 0);
+  const totalBet = Number(req.body?.totalBet ?? 0);
+
+  if (!locked) return res.status(400).json({ error: "Missing locked grid" });
+
+  return res.json(collectBallBonus(cfg, rng, locked, roundWinSoFar, totalBet));
 });
 
 app.listen(8080, () => {

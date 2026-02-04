@@ -133,10 +133,18 @@ export interface SpinResult {
   stickyWildMask?: boolean[][];
 }
 
+export interface BallBonusStep {
+  respinsLeft: number;
+  locked: Grid;
+  newBallsThisSpin: number;
+}
+
 export interface BallBonusResult {
   payout: number;
   locked: Grid;
+  steps: BallBonusStep[];
 }
+
 
 export interface CapInfo {
   applied: boolean;
@@ -147,8 +155,7 @@ export interface CapInfo {
 export interface SpinEnvelope {
   base: SpinResult;
   freeSpins?: SpinResult[];
-  ballBonus?: BallBonusResult;
-
+  ballBonusStart?: BallBonusState;
   totalWin: number;
   cap: CapInfo;
   totalBet: number;
@@ -177,4 +184,20 @@ export interface SimStats {
 
   percentiles: Record<string, number>; // payout multiples vs total bet
   buckets: WinBucket[];
+}
+
+export interface BallBonusState {
+  locked: Grid;
+  respinsLeft: number;
+  newBallsThisSpin: number;
+  runningPayout: number; // running total (no cap applied)
+  isComplete: boolean;
+}
+
+export interface BallBonusCollectResult {
+  payout: number;        // raw bonus payout
+  payoutApplied: number; // after cap (if cap is enabled)
+  finalTotalWin: number; // round win after applying cap
+  cap: CapInfo;
+  locked: Grid;
 }
