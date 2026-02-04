@@ -1,0 +1,322 @@
+import {
+  BallBonusResult,
+  Cell,
+  Grid,
+  LineWin,
+  SlotConfig,
+  SpinResult,
+  SymbolDef
+} from "./types";
+
+function randInt(rng: () => number, n: number) {
+  return Math.floor(rng() * n);
+}
+
+function weightedPickKey(rng: () => number, weights: Record<string, number>): string {
+  const entries = Object.entries(weights).filter(([, w]) => w > 0);
+  const total = entries.reduce((s, [, w]) => s + w, 0);
+  let r = rng() * total;
+  for (const [k, w] of entries) {
+    r -= w;
+    if (r <= 0) return k;
+  }
+  return entries[entries.length - 1][0];
+}
+
+function weightedPickIndex(rng: () => number, weights: number[]): number {
+  const total = weights.reduce((a, b) => a + b, 0);
+  let r = rng() * total;
+  for (let i = 0; i < weights.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return i;
+  }
+  return weights.length - 1;
+}
+
+function symbolMap(cfg: SlotConfig): Record<string, SymbolDef> {
+  return Object.fromEntries(cfg.symbols.map(s => [s.id, s]));
+}
+
+function rollBallValue(rng: () => number, def: SymbolDef): number {
+  const min = def.ballValue?.min ?? 1;
+  const max = def.ballValue?.max ?? 1;
+  return min + randInt(rng, max - min + 1);
+}
+
+function getBetting(cfg: SlotConfig) {
+  const denom = cfg.betting?.denom ?? 1;
+  const betPerLine = cfg.betting?.betPerLine ?? 1;
+  const enabledPaylines = cfg.betting?.enabledPaylines?.length
+    ? cfg.betting.enabledPaylines
+    : cfg.paylines.map((_, i) => i);
+
+  const totalBet = denom * betPerLine * enabledPaylines.length;
+  return { denom, betPerLine, enabledPaylines, totalBet };
+}
+
+function pickFromStrip(
+  strip: string[],
+  rng: () => number,
+  opts?: { wildId?: string; wildBoostFactor?: number; freeSpin?: boolean }
+) {
+  if (!strip.length) throw new Error("Empty strip");
+  if (!opts?.freeSpin || !opts.wildId || !opts.wildBoostFactor || opts.wildBoostFactor <= 1) {
+    return randInt(rng, strip.length);
+  }
+  const weights = strip.map(sym => (sym === opts.wildId ? opts.wildBoostFactor! : 1));
+  return weightedPickIndex(rng, weights);
+}
+
+function cloneMask(reels: number, rows: number, src?: boolean[][]): boolean[][] {
+  if (!src) return Array.from({ length: reels }, () => Array.from({ length: rows }, () => false));
+  return src.map(col => col.slice());
+}
+
+export function spinOnce(
+  cfg: SlotConfig,
+  rng: () => number,
+  opts?: { freeSpin?: boolean; stickyMask?: boolean[][] }
+): SpinResult {
+  const sm = symbolMap(cfg);
+  const wildId = cfg.symbols.find(s => s.isWild)?.id;
+  const { denom, betPerLine, enabledPaylines, totalBet } = getBetting(cfg);
+
+  const mode = cfg.mode ?? "weights";
+
+  // --- Generate grid ---
+  let grid: Grid = Array.from({ length: cfg.reels }, (_, reelIndex) => {
+    const col: Cell[] = [];
+
+    if (mode === "strips" && cfg.reelStrips?.[reelIndex]?.length) {
+      const strip = cfg.reelStrips[reelIndex];
+      const stop = pickFromStrip(strip, rng, {
+        freeSpin: !!opts?.freeSpin,
+        wildId,
+        wildBoostFactor: cfg.bonuses.freeSpins.wildBoostFactor
+      });
+
+      for (let row = 0; row < cfg.rows; row++) {
+        const sym = strip[(stop + row) % strip.length];
+        const def = sm[sym];
+        if (!def) throw new Error(`Unknown symbol in strip: ${sym}`);
+        const cell: Cell = { symbolId: sym };
+        if (def.isBall) cell.ballValue = rollBallValue(rng, def);
+        col.push(cell);
+      }
+    } else {
+      // weights mode
+      const baseWeights = cfg.reelWeights[reelIndex];
+      const weights = { ...baseWeights };
+
+      if (opts?.freeSpin && wildId && weights[wildId] != null) {
+        weights[wildId] = weights[wildId] * cfg.bonuses.freeSpins.wildBoostFactor;
+      }
+
+      for (let row = 0; row < cfg.rows; row++) {
+        const picked = weightedPickKey(rng, weights);
+        const def = sm[picked];
+        if (!def) throw new Error(`Unknown symbol: ${picked}`);
+        const cell: Cell = { symbolId: picked };
+        if (def.isBall) cell.ballValue = rollBallValue(rng, def);
+        col.push(cell);
+      }
+    }
+
+    return col;
+  });
+
+  // --- Expanding wilds ---
+  if (wildId && cfg.wildFeatures.expandingWildChance > 0) {
+    for (let r = 0; r < cfg.reels; r++) {
+      // If any wild is present in this reel, maybe expand it
+      const hasWild = grid[r].some(c => c.symbolId === wildId);
+      if (hasWild && rng() < cfg.wildFeatures.expandingWildChance) {
+        for (let row = 0; row < cfg.rows; row++) {
+          grid[r][row] = { symbolId: wildId };
+        }
+      }
+    }
+  }
+
+  // --- Sticky wilds (only meaningful during free spins) ---
+  let stickyWildMaskOut: boolean[][] | undefined = undefined;
+  if (opts?.freeSpin && cfg.wildFeatures.stickyWildsInFreeSpins && wildId) {
+    const mask = cloneMask(cfg.reels, cfg.rows, opts.stickyMask);
+
+    // Apply old sticky first
+    for (let r = 0; r < cfg.reels; r++) {
+      for (let row = 0; row < cfg.rows; row++) {
+        if (mask[r][row]) grid[r][row] = { symbolId: wildId };
+      }
+    }
+
+    // Update mask with any wilds from this spin
+    for (let r = 0; r < cfg.reels; r++) {
+      for (let row = 0; row < cfg.rows; row++) {
+        if (grid[r][row].symbolId === wildId) mask[r][row] = true;
+      }
+    }
+
+    stickyWildMaskOut = mask;
+  }
+
+  // --- Count scatters/balls ---
+  let scatterCount = 0;
+  let ballCount = 0;
+  for (let r = 0; r < cfg.reels; r++) {
+    for (let row = 0; row < cfg.rows; row++) {
+      const def = sm[grid[r][row].symbolId];
+      if (def?.isScatter) scatterCount++;
+      if (def?.isBall) ballCount++;
+    }
+  }
+
+  // --- Scatter pay ---
+  let scatterWin = 0;
+  const scatterId = cfg.bonuses.freeSpins.triggerSymbol;
+  const scatterDef = sm[scatterId];
+  if (scatterDef?.scatterPayouts && scatterCount >= 3) {
+    const mult = scatterDef.scatterPayouts[String(Math.min(5, scatterCount)) as "3" | "4" | "5"] ?? 0;
+
+    const paysOn = cfg.scatterPaysOn ?? "totalBet";
+    const base = paysOn === "totalBet" ? totalBet : denom * betPerLine;
+    scatterWin = mult * base;
+  }
+
+  // --- Line evaluation ---
+  const lineWins: LineWin[] = [];
+  const wildDef = wildId ? sm[wildId] : undefined;
+
+  for (const paylineIndex of enabledPaylines) {
+    const coords = cfg.paylines[paylineIndex];
+    if (!coords) continue;
+
+    // choose first non-wild regular symbol as target
+    let target: SymbolDef | undefined;
+    for (const [reel, row] of coords) {
+      const def = sm[grid[reel][row].symbolId];
+      if (!def) continue;
+      if (def.isScatter || def.isBall) continue;
+      if (def.isWild) continue;
+      target = def;
+      break;
+    }
+    if (!target && wildDef?.payouts) target = wildDef;
+    if (!target?.payouts) continue;
+
+    let count = 0;
+    let wildsUsed = 0;
+
+    for (const [reel, row] of coords) {
+      const def = sm[grid[reel][row].symbolId];
+      if (!def) break;
+      if (def.isScatter || def.isBall) break;
+
+      const isWild = !!wildId && def.id === wildId;
+
+      const matches =
+        def.id === target.id ||
+        isWild ||
+        (target.isWild && def.isWild);
+
+      if (!matches) break;
+
+      count++;
+      if (isWild) wildsUsed++;
+    }
+
+    if (count >= 3) {
+      const mult = target.payouts[String(count) as "3" | "4" | "5"] ?? 0;
+
+      let multiplierApplied = 1;
+      const wf = cfg.wildFeatures;
+      if (wf.wildMultiplier > 1 && wildsUsed > 0) {
+        multiplierApplied =
+          wf.wildMultiplierMode === "perWild"
+            ? Math.pow(wf.wildMultiplier, wildsUsed)
+            : wf.wildMultiplier;
+      }
+
+      const payout = mult * denom * betPerLine * multiplierApplied;
+
+      if (payout > 0) {
+        lineWins.push({
+          paylineIndex,
+          symbolId: target.id,
+          count,
+          payout,
+          wildsUsed,
+          multiplierApplied
+        });
+      }
+    }
+  }
+
+  const lineWinTotal = lineWins.reduce((s, w) => s + w.payout, 0);
+  const spinWin = lineWinTotal + scatterWin;
+
+  return {
+    grid,
+    lineWins,
+    lineWinTotal,
+    scatterWin,
+    spinWin,
+    scatterCount,
+    ballCount,
+    totalBet,
+    triggeredFreeSpins: scatterCount >= cfg.bonuses.freeSpins.count,
+    triggeredBallBonus: ballCount >= cfg.bonuses.ballBonus.count,
+    stickyWildMask: stickyWildMaskOut
+  };
+}
+
+export function runBallBonus(cfg: SlotConfig, rng: () => number): BallBonusResult {
+  const sm = symbolMap(cfg);
+  const ballId = cfg.bonuses.ballBonus.triggerSymbol;
+  const ballDef = sm[ballId];
+  if (!ballDef?.isBall) throw new Error("ballBonus.triggerSymbol must be a ball symbol");
+
+  const { denom, betPerLine } = getBetting(cfg);
+
+  const locked: Grid = Array.from({ length: cfg.reels }, () =>
+    Array.from({ length: cfg.rows }, () => ({ symbolId: "EMPTY" }))
+  );
+
+  let respinsLeft = cfg.bonuses.ballBonus.respins;
+
+  while (respinsLeft > 0) {
+    let droppedAny = false;
+
+    for (let r = 0; r < cfg.reels; r++) {
+      for (let row = 0; row < cfg.rows; row++) {
+        if (locked[r][row].symbolId !== "EMPTY") continue;
+
+        if (rng() < cfg.bonuses.ballBonus.ballDropChance) {
+          locked[r][row] = { symbolId: ballId, ballValue: rollBallValue(rng, ballDef) };
+          droppedAny = true;
+        }
+      }
+    }
+
+    if (droppedAny) respinsLeft = cfg.bonuses.ballBonus.respins;
+    else respinsLeft--;
+  }
+
+  let units = 0;
+  for (let r = 0; r < cfg.reels; r++) {
+    for (let row = 0; row < cfg.rows; row++) units += locked[r][row].ballValue ?? 0;
+  }
+
+  const j = cfg.bonuses.ballBonus.jackpots;
+  const jc = cfg.bonuses.ballBonus.jackpotChances;
+  if (j && jc) {
+    if (rng() < jc.extreme) units += j.extreme;
+    else if (rng() < jc.major) units += j.major;
+    else if (rng() < jc.minor) units += j.minor;
+  }
+
+  // Scale bonus with denom + betPerLine (common slot behavior)
+  const payout = units * denom * betPerLine;
+
+  return { payout, locked };
+}

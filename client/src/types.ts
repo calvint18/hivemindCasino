@@ -1,0 +1,118 @@
+export type SymbolId = string;
+
+export interface SymbolDef {
+  id: SymbolId;
+  label: string;
+  payouts?: Record<"3" | "4" | "5", number>;
+  scatterPayouts?: Record<"3" | "4" | "5", number>;
+  isWild?: boolean;
+  isScatter?: boolean;
+  isBall?: boolean;
+  ballValue?: { min: number; max: number };
+}
+
+export type SpinMode = "weights" | "strips";
+
+export interface WildFeaturesConfig {
+  expandingWildChance: number;
+  wildMultiplier: number;
+  wildMultiplierMode: "any" | "perWild";
+  stickyWildsInFreeSpins: boolean;
+}
+
+export interface BettingConfig {
+  denomOptions: number[];
+  denom: number;
+  betPerLineOptions: number[];
+  betPerLine: number;
+  enabledPaylines: number[];
+}
+
+export interface SlotConfig {
+  reels: number;
+  rows: number;
+
+  symbols: SymbolDef[];
+
+  reelWeights: Array<Record<SymbolId, number>>;
+  mode?: SpinMode;
+  reelStrips?: SymbolId[][];
+
+  paylines: Array<Array<[number, number]>>;
+
+  bonuses: {
+    freeSpins: { triggerSymbol: SymbolId; count: number; spins: number; wildBoostFactor: number };
+    ballBonus: {
+      triggerSymbol: SymbolId; count: number; respins: number; ballDropChance: number;
+      jackpots?: { minor: number; major: number; extreme: number };
+      jackpotChances?: { minor: number; major: number; extreme: number };
+    };
+  };
+
+  wildFeatures: WildFeaturesConfig;
+  betting: BettingConfig;
+
+  rtpTarget?: number;
+  maxWinMultiplier?: number;
+  scatterPaysOn?: "totalBet" | "betPerLine";
+}
+
+export interface Cell { symbolId: SymbolId; ballValue?: number; }
+export type Grid = Cell[][];
+
+export interface LineWin {
+  paylineIndex: number;
+  symbolId: SymbolId;
+  count: number;
+  payout: number;
+  wildsUsed: number;
+  multiplierApplied: number;
+}
+
+export interface SpinResult {
+  grid: Grid;
+  lineWins: LineWin[];
+  lineWinTotal: number;
+  scatterWin: number;
+  spinWin: number;
+  scatterCount: number;
+  ballCount: number;
+  totalBet: number;
+  triggeredFreeSpins: boolean;
+  triggeredBallBonus: boolean;
+}
+
+export interface BallBonusResult { payout: number; locked: Grid; }
+
+export interface CapInfo {
+  applied: boolean;
+  maxAllowed: number;
+  originalTotal: number;
+}
+
+export interface SpinEnvelope {
+  base: SpinResult;
+  freeSpins?: SpinResult[];
+  ballBonus?: BallBonusResult;
+  totalWin: number;
+  cap: CapInfo;
+  totalBet: number;
+}
+
+export interface WinBucket { label: string; count: number; prob: number; }
+
+export interface SimStats {
+  spins: number;
+  totalBetPerSpin: number;
+  totalWager: number;
+  totalPayout: number;
+  rtp: number;
+  hitRate: number;
+  freeSpinsTriggers: number;
+  ballBonusTriggers: number;
+  avgWin: number;
+  stdDevWin: number;
+  maxWin: number;
+  percentiles: Record<string, number>;
+  buckets: WinBucket[];
+}
